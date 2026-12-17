@@ -30,12 +30,14 @@ import com.snowplowanalytics.snowplow.runtime.{
   HttpClient,
   Metrics => CommonMetrics,
   Retrying,
+  Sentry,
   Telemetry,
   Webhook
 }
+import com.snowplowanalytics.snowplow.streams.compression.DecompressionConfig
 import com.snowplowanalytics.snowplow.streams.kinesis.{
   BackoffPolicy,
-  KinesisFactoryConfig,
+  KinesisHttpSourceConfig,
   KinesisSinkConfig,
   KinesisSinkConfigM,
   KinesisSourceConfig
@@ -52,34 +54,39 @@ class KinesisConfigSpec extends Specification with CatsEffect {
 
   private def minimal = {
     val path = Paths.get(getClass.getResource("/config.kinesis.minimal.hocon").toURI)
-    ConfigParser.configFromFile[IO, Config[KinesisFactoryConfig, KinesisSourceConfig, KinesisSinkConfig]](path).value.map { result =>
+    ConfigParser.configFromFile[IO, Config[Unit, KinesisHttpSourceConfig, KinesisSinkConfig]](path).value.map { result =>
       result must beRight(expectedMinimalConfig)
     }
   }
 
   private def extended = {
     val path = Paths.get(getClass.getResource("/config.kinesis.reference.hocon").toURI)
-    ConfigParser.configFromFile[IO, Config[KinesisFactoryConfig, KinesisSourceConfig, KinesisSinkConfig]](path).value.map { result =>
+    ConfigParser.configFromFile[IO, Config[Unit, KinesisHttpSourceConfig, KinesisSinkConfig]](path).value.map { result =>
       result must beRight(expectedExtendedConfig)
     }
   }
 }
 
 object KinesisConfigSpec {
-  private val expectedMinimalConfig = Config[KinesisFactoryConfig, KinesisSourceConfig, KinesisSinkConfig](
-    input = KinesisSourceConfig(
-      appName                          = "snowplow-databricks-loader",
-      streamName                       = "snowplow-enriched-events",
-      workerIdentifier                 = "test-hostname",
-      initialPosition                  = KinesisSourceConfig.InitialPosition.Latest,
-      retrievalMode                    = KinesisSourceConfig.Retrieval.Polling(1000),
-      customEndpoint                   = None,
-      dynamodbCustomEndpoint           = None,
-      cloudwatchCustomEndpoint         = None,
-      leaseDuration                    = 10.seconds,
-      maxLeasesToStealAtOneTimeFactor  = BigDecimal("2.0"),
-      checkpointThrottledBackoffPolicy = BackoffPolicy(minBackoff = 100.millis, maxBackoff = 1.second),
-      debounceCheckpoints              = 10.seconds
+  private val expectedMinimalConfig = Config[Unit, KinesisHttpSourceConfig, KinesisSinkConfig](
+    input = KinesisHttpSourceConfig(
+      kinesis = KinesisSourceConfig(
+        appName                          = "snowplow-databricks-loader",
+        streamName                       = "snowplow-enriched-events",
+        workerIdentifier                 = "test-hostname",
+        initialPosition                  = KinesisSourceConfig.InitialPosition.Latest,
+        retrievalMode                    = KinesisSourceConfig.Retrieval.Polling(750, 1500.millis),
+        customEndpoint                   = None,
+        dynamodbCustomEndpoint           = None,
+        cloudwatchCustomEndpoint         = None,
+        leaseDuration                    = 10.seconds,
+        maxLeasesToStealAtOneTimeFactor  = BigDecimal("2.0"),
+        checkpointThrottledBackoffPolicy = BackoffPolicy(minBackoff = 100.millis, maxBackoff = 1.second),
+        debounceCheckpoints              = 10.seconds,
+        maxRetries                       = 10,
+        apiCallAttemptTimeout            = 15.seconds
+      ),
+      http = None
     ),
     output = Config.Output(
       good = Config.Databricks(
@@ -104,7 +111,7 @@ object KinesisConfigSpec {
         maxRecordSize = 1000000
       )
     ),
-    streams = KinesisFactoryConfig(awsUserAgent = None),
+    streams = (),
     batching = Config.Batching(
       maxBytes                = 16000000,
       maxDelay                = 1.second,
@@ -125,7 +132,7 @@ object KinesisConfigSpec {
       moduleVersion   = None
     ),
     monitoring = Config.Monitoring(
-      metrics     = Config.Metrics(None),
+      metrics     = Config.Metrics(None, CommonMetrics.PrometheusConfig(Map.empty)),
       sentry      = None,
       healthProbe = Config.HealthProbe(port = Port.fromInt(8000).get, unhealthyLatency = 5.minutes),
       webhook     = Webhook.Config(endpoint = None, tags = Map.empty, heartbeat = 5.minutes)
@@ -134,23 +141,29 @@ object KinesisConfigSpec {
     skipSchemas             = List.empty,
     exitOnMissingIgluSchema = true,
     http                    = Config.Http(HttpClient.Config(4)),
-    dev                     = Config.DevFeatures(setEtlTstamp = false)
+    dev                     = Config.DevFeatures(setEtlTstamp = false),
+    decompression           = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000)
   )
 
-  private val expectedExtendedConfig = Config[KinesisFactoryConfig, KinesisSourceConfig, KinesisSinkConfig](
-    input = KinesisSourceConfig(
-      appName                          = "snowplow-databricks-loader",
-      streamName                       = "snowplow-enriched-events",
-      workerIdentifier                 = "test-hostname",
-      initialPosition                  = KinesisSourceConfig.InitialPosition.TrimHorizon,
-      retrievalMode                    = KinesisSourceConfig.Retrieval.Polling(1000),
-      customEndpoint                   = None,
-      dynamodbCustomEndpoint           = None,
-      cloudwatchCustomEndpoint         = None,
-      leaseDuration                    = 10.seconds,
-      maxLeasesToStealAtOneTimeFactor  = BigDecimal("2.0"),
-      checkpointThrottledBackoffPolicy = BackoffPolicy(minBackoff = 100.millis, maxBackoff = 1.second),
-      debounceCheckpoints              = 10.seconds
+  private val expectedExtendedConfig = Config[Unit, KinesisHttpSourceConfig, KinesisSinkConfig](
+    input = KinesisHttpSourceConfig(
+      kinesis = KinesisSourceConfig(
+        appName                          = "snowplow-databricks-loader",
+        streamName                       = "snowplow-enriched-events",
+        workerIdentifier                 = "test-hostname",
+        initialPosition                  = KinesisSourceConfig.InitialPosition.TrimHorizon,
+        retrievalMode                    = KinesisSourceConfig.Retrieval.Polling(1000, 1500.millis),
+        customEndpoint                   = None,
+        dynamodbCustomEndpoint           = None,
+        cloudwatchCustomEndpoint         = None,
+        leaseDuration                    = 10.seconds,
+        maxLeasesToStealAtOneTimeFactor  = BigDecimal("2.0"),
+        checkpointThrottledBackoffPolicy = BackoffPolicy(minBackoff = 100.millis, maxBackoff = 1.second),
+        debounceCheckpoints              = 10.seconds,
+        maxRetries                       = 10,
+        apiCallAttemptTimeout            = 15.seconds
+      ),
+      http = None
     ),
     output = Config.Output(
       good = Config.Databricks(
@@ -175,7 +188,7 @@ object KinesisConfigSpec {
         maxRecordSize = 1000000
       )
     ),
-    streams = KinesisFactoryConfig(awsUserAgent = None),
+    streams = (),
     batching = Config.Batching(
       maxBytes                = 16000000,
       maxDelay                = 1.second,
@@ -205,9 +218,10 @@ object KinesisConfigSpec {
             period   = 1.minute,
             prefix   = "snowplow.databricks-loader"
           )
-        )
+        ),
+        prometheus = CommonMetrics.PrometheusConfig(Map("myTag" -> "xyz"))
       ),
-      sentry = Some(Config.SentryM[Id](dsn = "https://public@sentry.example.com/1", tags = Map("myTag" -> "xyz"))),
+      sentry = Some(Sentry.ConfigM[Id](dsn = "https://public@sentry.example.com/1", environment = None, tags = Map("myTag" -> "xyz"))),
       healthProbe = Config.HealthProbe(
         port             = Port.fromInt(8000).get,
         unhealthyLatency = 5.minutes
@@ -224,6 +238,7 @@ object KinesisConfigSpec {
     ),
     exitOnMissingIgluSchema = true,
     http                    = Config.Http(HttpClient.Config(4)),
-    dev                     = Config.DevFeatures(setEtlTstamp = false)
+    dev                     = Config.DevFeatures(setEtlTstamp = false),
+    decompression           = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000)
   )
 }

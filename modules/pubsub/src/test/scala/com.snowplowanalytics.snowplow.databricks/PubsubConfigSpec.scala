@@ -30,16 +30,12 @@ import com.snowplowanalytics.snowplow.runtime.{
   HttpClient,
   Metrics => CommonMetrics,
   Retrying,
+  Sentry,
   Telemetry,
   Webhook
 }
-import com.snowplowanalytics.snowplow.streams.pubsub.{
-  GcpUserAgent => PubsubUserAgent,
-  PubsubFactoryConfig,
-  PubsubSinkConfig,
-  PubsubSinkConfigM,
-  PubsubSourceConfig
-}
+import com.snowplowanalytics.snowplow.streams.compression.DecompressionConfig
+import com.snowplowanalytics.snowplow.streams.pubsub.{PubsubFactoryConfig, PubsubSinkConfig, PubsubSinkConfigM, PubsubSourceConfig}
 
 class PubsubConfigSpec extends Specification with CatsEffect {
   import PubsubConfigSpec._
@@ -98,7 +94,7 @@ object PubsubConfigSpec {
         maxRecordSize = 9000000
       )
     ),
-    streams = PubsubFactoryConfig(PubsubUserAgent("Snowplow OSS", "databricks-loader"), None),
+    streams = PubsubFactoryConfig(emulatorHost = None),
     batching = Config.Batching(
       maxBytes                = 16000000,
       maxDelay                = 1.second,
@@ -119,7 +115,7 @@ object PubsubConfigSpec {
     ),
     cpuParallelismFactor = 0.75,
     monitoring = Config.Monitoring(
-      metrics     = Config.Metrics(None),
+      metrics     = Config.Metrics(None, CommonMetrics.PrometheusConfig(Map.empty)),
       sentry      = None,
       healthProbe = Config.HealthProbe(port = Port.fromInt(8000).get, unhealthyLatency = 5.minutes),
       webhook     = Webhook.Config(endpoint = None, tags = Map.empty, heartbeat = 5.minutes)
@@ -128,7 +124,8 @@ object PubsubConfigSpec {
     skipSchemas             = List.empty,
     exitOnMissingIgluSchema = true,
     http                    = Config.Http(HttpClient.Config(4)),
-    dev                     = Config.DevFeatures(setEtlTstamp = false)
+    dev                     = Config.DevFeatures(setEtlTstamp = false),
+    decompression           = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000)
   )
 
   private val expectedExtendedConfig = Config[PubsubFactoryConfig, PubsubSourceConfig, PubsubSinkConfig](
@@ -163,7 +160,7 @@ object PubsubConfigSpec {
         maxRecordSize = 9000000
       )
     ),
-    streams = PubsubFactoryConfig(PubsubUserAgent("Snowplow OSS", "databricks-loader"), None),
+    streams = PubsubFactoryConfig(emulatorHost = None),
     batching = Config.Batching(
       maxBytes                = 16000000,
       maxDelay                = 1.second,
@@ -193,9 +190,10 @@ object PubsubConfigSpec {
             period   = 1.minute,
             prefix   = "snowplow.databricks-loader"
           )
-        )
+        ),
+        prometheus = CommonMetrics.PrometheusConfig(Map("myTag" -> "xyz"))
       ),
-      sentry = Some(Config.SentryM[Id](dsn = "https://public@sentry.example.com/1", tags = Map("myTag" -> "xyz"))),
+      sentry = Some(Sentry.ConfigM[Id](dsn = "https://public@sentry.example.com/1", environment = None, tags = Map("myTag" -> "xyz"))),
       healthProbe = Config.HealthProbe(
         port             = Port.fromInt(8000).get,
         unhealthyLatency = 5.minutes
@@ -212,6 +210,7 @@ object PubsubConfigSpec {
     ),
     exitOnMissingIgluSchema = true,
     http                    = Config.Http(HttpClient.Config(4)),
-    dev                     = Config.DevFeatures(setEtlTstamp = false)
+    dev                     = Config.DevFeatures(setEtlTstamp = false),
+    decompression           = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000)
   )
 }

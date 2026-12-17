@@ -29,6 +29,7 @@ import com.snowplowanalytics.snowplow.streams.{
   SourceAndAck,
   TokenedEvents
 }
+import com.snowplowanalytics.snowplow.streams.compression.DecompressionConfig
 import com.snowplowanalytics.snowplow.databricks.processing.{DatabricksUploader, ParquetSerializer}
 import com.snowplowanalytics.snowplow.runtime.{AppHealth, AppInfo}
 
@@ -101,7 +102,8 @@ object MockEnvironment {
         badRowMaxSize           = 1000000,
         schemasToSkip           = List.empty,
         exitOnMissingIgluSchema = false,
-        devFeatures             = Config.DevFeatures(false)
+        devFeatures             = Config.DevFeatures(false),
+        decompression           = DecompressionConfig(maxBytesInBatch = 5242880, maxBytesSinglePayload = 10000000)
       )
       MockEnvironment(state, env)
     }
@@ -188,6 +190,7 @@ object MockEnvironment {
     def incrementSetupErrors(): IO[Unit] =
       ref.update(_.withAction(IncrementedSetupErrors))
 
+    def scrape: IO[String]          = IO.pure("")
     def report: Stream[IO, Nothing] = Stream.never[IO]
   }
 

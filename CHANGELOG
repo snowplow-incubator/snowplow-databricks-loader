@@ -1,3 +1,11 @@
+Version 0.5.0 (2026-05-13)
+--------------------------
+Add sync workflow for snowplow-databricks-loader (#1)
+Add Claude Code GitHub Action workflow (#3)
+Bump common-streams to 0.24.0 (#4)
+Bump dependencies (#5)
+Bump to common-streams 0.24.1 (#7)
+
 Version 0.4.0 (2025-11-19)
 --------------------------
 Fix setup error metric classification (#19)

@@ -12,10 +12,10 @@ package com.snowplowanalytics.snowplow.databricks
 
 import cats.effect.IO
 
-import com.snowplowanalytics.snowplow.streams.kinesis.{KinesisFactory, KinesisFactoryConfig, KinesisSinkConfig, KinesisSourceConfig}
+import com.snowplowanalytics.snowplow.streams.kinesis.{KinesisFactory, KinesisHttpSourceConfig, KinesisSinkConfig}
 
-object AwsApp extends LoaderApp[KinesisFactoryConfig, KinesisSourceConfig, KinesisSinkConfig](BuildInfo) {
+object AwsApp extends LoaderApp[Unit, KinesisHttpSourceConfig, KinesisSinkConfig](BuildInfo) {
 
-  override def toFactory: FactoryProvider = KinesisFactory.resource[IO](_)
+  override def toFactory: FactoryProvider = _ => KinesisFactory.resource[IO]
 
 }
