@@ -12,12 +12,21 @@ package com.snowplowanalytics.snowplow.databricks.processing
 
 import cats.implicits._
 import cats.effect.{Async, Sync}
+import cats.effect.syntax.all._
 import com.databricks.sdk.WorkspaceClient
-import com.databricks.sdk.core.{DatabricksConfig, UserAgent}
-import com.databricks.sdk.core.error.platform.{NotFound, PermissionDenied, Unauthenticated}
+import com.databricks.sdk.core.{DatabricksConfig, DatabricksError, UserAgent}
+import com.databricks.sdk.core.error.platform.{BadRequest, NotFound, PermissionDenied, Unauthenticated}
+import com.databricks.sdk.core.error.details.ErrorDetails
 import com.databricks.sdk.service.files.{FilesAPI, UploadRequest}
+import io.circe.parser.{parse => parseJson}
+import org.http4s.{Method, Request, Uri}
+import org.http4s.client.Client
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
+
+import scala.concurrent.duration.DurationInt
+import scala.jdk.CollectionConverters._
+import scala.jdk.OptionConverters._
 
 import java.io.ByteArrayInputStream
 import java.util.UUID
@@ -40,13 +49,25 @@ object DatabricksUploader {
     def upload(bytes: ByteArrayInputStream): F[Unit]
   }
 
+  /**
+   * Raised when an upload failed with an ambiguous error and the configured host does not serve
+   * Databricks' `/.well-known/databricks-config` endpoint
+   */
+  final class NotADatabricksHost(host: String, cause: Throwable)
+      extends RuntimeException(s"Host $host does not look like a Databricks workspace", cause)
+
   private implicit def logger[F[_]: Sync]: Logger[F] = Slf4jLogger.getLogger[F]
 
-  def build[F[_]: Sync](config: Config.Databricks): F[DatabricksUploader[F]] =
+  /**
+   * @param httpClient
+   *   Used to probe the host after an ambiguous upload error. It must not follow redirects or
+   *   retry, because the probe's verdict depends on the first response the host gives.
+   */
+  def build[F[_]: Async](config: Config.Databricks, httpClient: Client[F]): F[DatabricksUploader[F]] =
     for {
       _ <- Sync[F].delay(UserAgent.withProduct("snowplow-loader", "0.0.0"))
-      ws <- Sync[F].delay(new WorkspaceClient(databricksConfig(config)))
-    } yield impl(ws.files)
+      ws <- Sync[F].blocking(new WorkspaceClient(databricksConfig(config)))
+    } yield impl(ws.files, ws.config.getHost, httpClient)
 
   def withHandledErrors[F[_]: Async](
     underlying: DatabricksUploader[F],
@@ -81,14 +102,70 @@ object DatabricksUploader {
       } yield ()
   }
 
-  private def impl[F[_]: Sync](api: FilesAPI): DatabricksUploader[F] = new DatabricksUploader[F] {
+  private def impl[F[_]: Async](
+    api: FilesAPI,
+    host: String,
+    httpClient: Client[F]
+  ): DatabricksUploader[F] = new DatabricksUploader[F] {
     def upload(bytes: ByteArrayInputStream, path: String): F[Unit] =
       for {
         _ <- Logger[F].debug(show"Uploading file of size ${bytes.available} to $path")
         req = new UploadRequest().setFilePath(path).setContents(bytes).setOverwrite(false)
-        _ <- Sync[F].blocking(api.upload(req))
+        _ <- Sync[F].blocking(api.upload(req)).handleErrorWith { e =>
+               if (isAmbiguous(e)) probeHost(httpClient, host, e) else Sync[F].raiseError(e)
+             }
       } yield ()
   }
+
+  /**
+   * A 404 or 405 without a Databricks error code could come from a non-Databricks host, or from a
+   * gateway in front of a real workspace. The response alone cannot tell the two apart.
+   */
+  private def isAmbiguous(t: Throwable): Boolean =
+    causeChain(t).exists {
+      case de: DatabricksError =>
+        (de.getStatusCode === 404 || de.getStatusCode === 405) && Option(de.getErrorCode).forall(_.isEmpty)
+      case _ => false
+    }
+
+  /**
+   * Re-raises the original error unless the host definitely does not serve the Databricks-specific
+   * `/.well-known/databricks-config` endpoint: a 404, or a 200 whose body is not a JSON object.
+   * Every other probe result (3xx, 401, 403, other 4xx, 5xx, 429, timeout, IO error) is
+   * inconclusive and treated as transient, because a customer alert must only be sent for a certain
+   * misconfiguration. A redirect or an auth wall on this path may come from a proxy in front of a
+   * real workspace.
+   */
+  private def probeHost[F[_]: Async](
+    httpClient: Client[F],
+    host: String,
+    original: Throwable
+  ): F[Unit] = {
+    val probeUrl = s"${host.stripSuffix("/")}/.well-known/databricks-config"
+
+    val probe: F[(Int, Option[String])] =
+      Uri.fromString(probeUrl).liftTo[F].flatMap { uri =>
+        httpClient.run(Request[F](Method.GET, uri)).use { resp =>
+          if (resp.status.code === 200) resp.bodyText.compile.string.map(body => (200, Some(body)))
+          else Sync[F].pure((resp.status.code, None))
+        }
+      }
+
+    probe.timeout(5.seconds).attempt.flatMap {
+      case Right((status, body)) if status === 404 || body.exists(!isJsonObject(_)) =>
+        Logger[F].warn(show"Probe of $probeUrl returned HTTP $status") *>
+          Sync[F].raiseError(new NotADatabricksHost(host, original))
+      case Right((status, _)) =>
+        Logger[F].debug(show"Probe of $probeUrl returned HTTP $status") *>
+          Sync[F].raiseError(original)
+      case Left(probeError) =>
+        Logger[F].warn(probeError)(show"Probe of $probeUrl failed") *>
+          Sync[F].raiseError(original)
+    }
+  }
+
+  private def isJsonObject(body: String): Boolean =
+    parseJson(body).exists(_.isObject)
 
   private def generatePath(
     config: Config.Databricks,
@@ -108,6 +185,9 @@ object DatabricksUploader {
     config.oauth.foreach { oauth =>
       c.setClientId(oauth.clientId)
       c.setClientSecret(oauth.clientSecret)
+      // `files` is the only scope the Files API needs. Requesting more fails with `access_denied`
+      // for secrets scoped to `files` only. The SDK mutates this list, so it must be mutable.
+      c.setScopes(new java.util.ArrayList(java.util.List.of("files")))
     }
     c.setHttpTimeoutSeconds(config.httpTimeout.toSeconds.toInt)
     c
@@ -138,29 +218,42 @@ object DatabricksUploader {
     case pd: PermissionDenied =>
       // PermissionDenied exception messages are clean, short and helpful
       s"Permission denied by Databricks: ${pd.getMessage}"
-    case nf: NotFound =>
-      if (nf.getErrorCode == "FOUND") {
-        // If hostname returns 404, it returns NotFound exception
-        // with "FOUND" error code.
-        // We return static message because error message from exception
-        // contains response body from the hostname, and it might be verbose
-        // html source code as well.
-        "Invalid Databricks hostname"
-      } else {
-        // It returns NotFound exception for non-existing resources
-        // as well. However, error code is "NOT_FOUND" in those cases.
-        // NotFound exception messages are clean, short and helpful
-        // in those cases.
-        s"Not Found: ${nf.getMessage}"
-      }
+    case nf: NotFound if Option(nf.getErrorCode).exists(_.nonEmpty) =>
+      // A NotFound with a Databricks error code (e.g. NOT_FOUND for a missing catalog, schema or
+      // volume) has a clean, short message authored by Databricks. Without an error code the message
+      // may be a raw response body from any host, so it is never used in an alert.
+      s"Not Found: ${nf.getMessage}"
+    case _: NotADatabricksHost =>
+      "Invalid Databricks hostname"
     case _: UnknownHostException =>
       "Invalid Databricks hostname"
+
+    case e: BadRequest if reasons(e).contains("FILES_API_UC_IAM_ROLE_NON_SELF_ASSUMING") =>
+      "IAM role is not self-assuming. Check your role's trust policy to allow the role to assume itself"
+
+    case e: BadRequest if reasons(e).contains("FILES_API_AWS_FORBIDDEN") =>
+      "Access to the storage bucket is forbidden by AWS"
   }
+
+  private def reasons(e: BadRequest): Set[String] =
+    reasonFromErrorInfo(e).toSet ++ reasonFromUnknownDetails(e)
+
+  private def reasonFromErrorInfo(exception: BadRequest): Option[String] =
+    Option(exception.getErrorDetails).flatMap(_.errorInfo.toScala.map(_.reason))
+
+  // Extracts reason from unknown details that Databricks returns as JSON nodes instead of typed ErrorInfo.
+  // Example JSON: {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"FILES_API_AWS_FORBIDDEN","domain":"filesystem.databricks.com"}
+  private def reasonFromUnknownDetails(exception: BadRequest): Set[String] =
+    Option(exception.getErrorDetails)
+      .toSet[ErrorDetails]
+      .flatMap(_.unknownDetails().asScala)
+      .flatMap(node => Option(node.path("reason").asText()).filter(_.nonEmpty))
 
   // Checks if an exception or any exception in its cause chain is a setup error
   private def isSetupErrorInChain(throwable: Throwable): Boolean =
-    Iterator
-      .unfold(throwable)(t => Option(t).map(ex => (ex, ex.getCause)))
-      .exists(isSetupError.isDefinedAt)
+    causeChain(throwable).exists(isSetupError.isDefinedAt)
+
+  private def causeChain(throwable: Throwable): Iterator[Throwable] =
+    Iterator.unfold(throwable)(t => Option(t).map(ex => (ex, ex.getCause)))
 
 }

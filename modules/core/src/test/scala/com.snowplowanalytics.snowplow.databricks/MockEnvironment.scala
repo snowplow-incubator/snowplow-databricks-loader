@@ -10,7 +10,6 @@
  */
 package com.snowplowanalytics.snowplow.databricks
 
-import cats.implicits._
 import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource, Unique}
 import org.http4s.client.Client
@@ -20,21 +19,14 @@ import fs2.Stream
 import fs2.io.file.Files
 
 import com.snowplowanalytics.iglu.client.Resolver
-import com.snowplowanalytics.snowplow.streams.{
-  EventProcessingConfig,
-  EventProcessor,
-  ListOfList,
-  Sink,
-  Sinkable,
-  SourceAndAck,
-  TokenedEvents
-}
+import com.snowplowanalytics.snowplow.streams.{EventProcessingConfig, EventProcessor, Sink, Sinkable, SourceAndAck, TokenedEvents}
 import com.snowplowanalytics.snowplow.streams.compression.DecompressionConfig
 import com.snowplowanalytics.snowplow.databricks.processing.{DatabricksUploader, ParquetSerializer}
 import com.snowplowanalytics.snowplow.runtime.{AppHealth, AppInfo}
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
 
 case class MockEnvironment(state: Ref[IO, MockEnvironment.Results], environment: Environment[IO])
 
@@ -53,6 +45,9 @@ object MockEnvironment {
     case object IncrementedSetupErrors extends Action
     case class BecameUnhealthy(service: RuntimeService) extends Action
     case class BecameHealthy(service: RuntimeService) extends Action
+    case object BecameHealthyForSetup extends Action
+    case class BecameUnhealthyForSetup(alert: Alert) extends Action
+    case class AttemptedUpload(attemptCounter: Int) extends Action
   }
   import Action._
 
@@ -62,8 +57,14 @@ object MockEnvironment {
    *   The Actions that happened to this mock environment during a test
    * @param uploaded
    *   The events that this mock environment uploaded during a test
+   * @param writtenToBad
+   *   The bad rows that this mock environment sent to the bad sink during a test
    */
-  case class Results(actions: Vector[Action], uploaded: Vector[Vector[RowParquetRecord]]) {
+  case class Results(
+    actions: Vector[Action],
+    uploaded: Vector[Vector[RowParquetRecord]],
+    writtenToBad: Vector[String]
+  ) {
     def withAction(action: Action): Results =
       copy(actions = actions :+ action)
   }
@@ -73,12 +74,14 @@ object MockEnvironment {
    *
    * @param inputs
    *   Input events to send into the environment.
+   * @param mocks
+   *   Responses we want the mocked services to return when someone calls them
    * @return
    *   An environment and a Ref that records the actions make by the environment
    */
-  def build(inputs: List[TokenedEvents]): Resource[IO, MockEnvironment] =
+  def build(inputs: List[TokenedEvents], mocks: Mocks): Resource[IO, MockEnvironment] =
     for {
-      state <- Resource.eval(Ref[IO].of(Results(Vector.empty, Vector.empty)))
+      state <- Resource.eval(Ref[IO].of(Results(Vector.empty, Vector.empty, Vector.empty)))
       batching = Config.Batching(
                    maxBytes                = 16000000,
                    maxDelay                = 10.seconds,
@@ -89,7 +92,7 @@ object MockEnvironment {
       val env = Environment(
         appInfo                 = appInfo,
         source                  = testSourceAndAck(inputs, state),
-        badSink                 = testSink(state),
+        badSink                 = testSink(mocks.badSinkResponse, state),
         resolver                = Resolver[IO](Nil, None),
         httpClient              = testHttpClient,
         databricks              = testDatabricksUploader(state),
@@ -107,6 +110,18 @@ object MockEnvironment {
       )
       MockEnvironment(state, env)
     }
+
+  final case class Mocks(badSinkResponse: Response[Unit])
+
+  object Mocks {
+    val default: Mocks = Mocks(badSinkResponse = Response.Success(()))
+  }
+
+  sealed trait Response[+A]
+  object Response {
+    final case class Success[A](value: A) extends Response[A]
+    final case class ExceptionThrown(value: Throwable) extends Response[Nothing]
+  }
 
   val appInfo = new AppInfo {
     def name        = "databricks-loader-test"
@@ -134,9 +149,7 @@ object MockEnvironment {
             _ <- copyToByteArray
             _ <- writeToTempFile
             contents <- IO.blocking(ParquetReader.generic.read(Parquet4sPath(path.toNioPath)).toVector)
-            _ <- state.update { case Results(actions, uploaded) =>
-                   Results(actions :+ UploadedFile, uploaded :+ contents)
-                 }
+            _ <- state.update(s => s.copy(actions = s.actions :+ UploadedFile, uploaded = s.uploaded :+ contents))
           } yield ()
         }
     }
@@ -160,9 +173,15 @@ object MockEnvironment {
         IO.pure(None)
     }
 
-  private def testSink(ref: Ref[IO, Results]): Sink[IO] = new Sink[IO] {
-    override def sink(batch: ListOfList[Sinkable]): IO[Unit] =
-      ref.update(_.withAction(SentToBad(batch.size)))
+  private def testSink(mockedResponse: Response[Unit], ref: Ref[IO, Results]): Sink[IO] = new Sink[IO] {
+    override def sink(batch: Iterable[Sinkable]): IO[Unit] =
+      mockedResponse match {
+        case Response.Success(_) =>
+          val strings = batch.map(s => new String(s.bytes, StandardCharsets.UTF_8)).toVector
+          ref.update(s => s.copy(actions = s.actions :+ SentToBad(strings.size.toLong), writtenToBad = s.writtenToBad ++ strings))
+        case Response.ExceptionThrown(value) =>
+          IO.raiseError(value)
+      }
 
     override def isHealthy: IO[Boolean] = IO.pure(true)
   }
@@ -194,12 +213,12 @@ object MockEnvironment {
     def report: Stream[IO, Nothing] = Stream.never[IO]
   }
 
-  private def testAppHealth(ref: Ref[IO, Results]): AppHealth.Interface[IO, Alert, RuntimeService] =
+  def testAppHealth(ref: Ref[IO, Results]): AppHealth.Interface[IO, Alert, RuntimeService] =
     new AppHealth.Interface[IO, Alert, RuntimeService] {
       def beHealthyForSetup: IO[Unit] =
-        IO.unit
+        ref.update(_.withAction(BecameHealthyForSetup))
       def beUnhealthyForSetup(alert: Alert): IO[Unit] =
-        IO.unit
+        ref.update(_.withAction(BecameUnhealthyForSetup(alert)))
       def beHealthyForRuntimeService(service: RuntimeService): IO[Unit] =
         ref.update(_.withAction(BecameHealthy(service)))
       def beUnhealthyForRuntimeService(service: RuntimeService): IO[Unit] =

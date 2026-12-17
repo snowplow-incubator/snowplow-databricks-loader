@@ -72,7 +72,7 @@ object Environment {
       badSink <- factory
                    .sink(config.main.output.bad.sink)
                    .onError(_ => Resource.eval(appHealth.beUnhealthyForRuntimeService(RuntimeService.BadSink)))
-      databricks <- Resource.eval(DatabricksUploader.build[F](config.main.output.good))
+      databricks <- Resource.eval(DatabricksUploader.build[F](config.main.output.good, httpClient))
       databricksWrapped = DatabricksUploader.withHandledErrors(databricks, appHealth, config.main.output.good, config.main.retries, metrics)
       serializer <- ParquetSerializer.resource(config.main.batching, config.main.output.good.compression)
       cpuParallelism    = chooseCpuParallelism(config.main)

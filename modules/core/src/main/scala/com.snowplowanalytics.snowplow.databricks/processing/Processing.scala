@@ -166,14 +166,18 @@ object Processing {
     _.evalTap { batch =>
       if (batch.badAccumulated.nonEmpty) {
         val serialized =
-          batch.badAccumulated.mapUnordered(badRow => BadRowsSerializer.withMaxSize(badRow, badRowProcessor, env.badRowMaxSize))
-        env.badSink.sinkSimple(serialized)
+          batch.badAccumulated.map(badRow => BadRowsSerializer.withMaxSize(badRow, badRowProcessor, env.badRowMaxSize))
+        env.badSink
+          .sinkSimple(serialized.view)
+          .onError { _ =>
+            env.appHealth.beUnhealthyForRuntimeService(RuntimeService.BadSink)
+          }
       } else Applicative[F].unit
     }
 
   private def setBadMetric[F[_], A](env: Environment[F]): Pipe[F, Transformed, Transformed] =
     _.evalTap { batch =>
-      env.metrics.addBad(batch.badAccumulated.size)
+      env.metrics.addBad(batch.badAccumulated.size.toLong)
     }
 
   private def setPostLoadMetrics[F[_]: Sync](env: Environment[F]): Pipe[F, Serialized, Serialized] =
